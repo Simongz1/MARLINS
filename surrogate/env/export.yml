@@ -1,0 +1,14 @@
+# Export environment (export_torchscript.py). The TorchScript file must be written by the same
+# torch as MOOSE's libtorch (2.1.0); a file written by a newer torch will not load in ml-opt.
+# torch 2.1.0 has wheels only up to Python 3.11, and needs numpy < 2.
+#   conda env create -f export.yml
+name: surrogate-export
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy<2
+  - pip
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cpu   # Linux: CPU wheel (macOS ignores it)
+      - torch==2.1.0

@@ -1,0 +1,13 @@
+# MOOSE build/run environment used for ml-opt on Negishi (exported from ~/.conda/envs/moose).
+#   conda env create -f moose.yml
+name: moose
+channels:
+  - https://conda.software.inl.gov/public
+  - conda-forge
+dependencies:
+  - moose-dev=2026.08.19=mpich   # pulls moose-petsc 3.25.4, moose-libmesh 2026.08.18, moose-wasp, mpich, gcc/gxx 14.4
+  - libtool
+  # used for post-processing only (Exodus -> movies):
+  - paraview
+  - ffmpeg
+  - imageio-ffmpeg

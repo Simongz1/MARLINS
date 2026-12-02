@@ -1,0 +1,15 @@
+# Training environment (train_increment.py, surrogate.py, fd_kinetics.py).
+# v2 was trained on a Gilbreth GPU node in a venv: Python 3.12.11, torch 2.15.0+cu132, numpy 2.5.5.
+#   conda env create -f train.yml
+# Use the CUDA index matching the GPU driver (nvidia-smi); cu128 works on older drivers.
+name: surrogate-train
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu132
+      - torch==2.15.0
+      - numpy==2.5.5
+      - matplotlib    # optional: only for the training/diagnostic figures
