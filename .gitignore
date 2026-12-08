@@ -313,3 +313,6 @@ binaryoutput
 # Nsight Systems profiling output
 *.nsys-rep
 *.sqlite
+
+# numpy containers from the training and running of the NN
+*.npz

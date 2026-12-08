@@ -5,6 +5,14 @@ written so the functions accept numpy arrays or torch tensors.
 
 Layout: state U has shape (..., 4, nx, ny) with channels (Y1, Y2, Y3, T); axis -2 is x
 (index i), axis -1 is y (index j), nodes at x = i*dx, as in kinetics2D.C. Units: nm, ns, K.
+
+Variable density (optional, rho=None reproduces kinetics2D.C exactly): rho is the relative
+density rho / RHO on the nodes, shape (..., nx, ny). The energy balance is
+    rho cv dT/dt = div(k grad T) + rho Q w,
+so the node heat capacity is rho cv, the conductivity is k = K_COND (rho / RHO)^k_exp (face values
+by harmonic mean, so the scheme conserves energy), and the heat released per volume scales with rho
+(per unit mass, dT/dt from reaction is unchanged). k_exp = 0 (constant k) is what the multimaterial
+mechanics solvers use; k_exp = 1 keeps the diffusivity constant.
 """
 import numpy as np
 
@@ -59,8 +67,37 @@ def _second_difference(T, axis, h):
     return _cat(xp, [low, interior, high], axis)
 
 
-def residual(U, dx, dy):
-    """assembleResidual in kinetics2D.C: dU/dt for (Y1, Y2, Y3, T)."""
+def _take(a, axis, start, stop):
+    index = [slice(None)] * a.ndim
+    index[axis] = slice(start, stop)
+    return a[tuple(index)]
+
+
+def _conduction_variable(T, rho, kappa, axis, h):
+    """Conservative div(k grad T) / (rho cv) along one axis, in K/ns.
+
+    kappa = k / K_COND on the nodes; faces use the harmonic mean, interior nodes the flux
+    difference. The two end nodes keep the one-sided closure of kinetics2D.C, scaled by the
+    local diffusivity kappa / rho (they are walls, as in the constant-density solver)."""
+    xp = _xp(T)
+    n = T.shape[axis]
+    c = ALPHA / (h * h)
+    k0, k1 = _take(kappa, axis, 0, n - 1), _take(kappa, axis, 1, n)
+    k_face = 2 * k0 * k1 / (k0 + k1)
+    flux = k_face * (_take(T, axis, 1, n) - _take(T, axis, 0, n - 1))  # face i+1/2
+    interior = c * (_take(flux, axis, 1, n - 1) - _take(flux, axis, 0, n - 2)) / _take(rho, axis, 1, n - 1)
+    local = kappa / rho
+    low = 0.5 * c * _take(local, axis, 0, 1) * (-7 * _take(T, axis, 0, 1) + 8 * _take(T, axis, 1, 2)
+                                                 - _take(T, axis, 2, 3))
+    high = 0.5 * c * _take(local, axis, n - 1, n) * (-7 * _take(T, axis, n - 1, n)
+                                                      + 8 * _take(T, axis, n - 2, n - 1) - _take(T, axis, n - 3, n - 2))
+    return _cat(xp, [low, interior, high], axis)
+
+
+def residual(U, dx, dy, rho=None, k_exp=0.0):
+    """assembleResidual in kinetics2D.C: dU/dt for (Y1, Y2, Y3, T).
+
+    rho: optional relative density (..., nx, ny) (see the module docstring); None = uniform."""
     xp = _xp(U)
     Y1, Y2, T = U[..., 0, :, :], U[..., 1, :, :], U[..., 3, :, :]
     r1 = Z1 * xp.exp(-E1 / (R * T))
@@ -69,7 +106,11 @@ def residual(U, dx, dy):
     heat = (reaction_heat(A1, B1, T) * w1 + reaction_heat(A2, B2, T) * w2) / CV
     # No reaction heating on wall nodes (C++: only when !xWall && !yWall).
     heat = heat * interior_mask(T)
-    dT = _second_difference(T, -2, dx) + _second_difference(T, -1, dy) + heat
+    if rho is None:
+        dT = _second_difference(T, -2, dx) + _second_difference(T, -1, dy) + heat
+    else:
+        kappa = rho ** k_exp
+        dT = _conduction_variable(T, rho, kappa, -2, dx) + _conduction_variable(T, rho, kappa, -1, dy) + heat
     return _stack(xp, [-w1, w1 - w2, w2, dT], -3)
 
 
@@ -80,20 +121,26 @@ def interior_mask(T):
     return mask
 
 
-def rk3_step(U, dt, dx, dy):
+def rk3_step(U, dt, dx, dy, rho=None, k_exp=0.0):
     """RK3Step in kinetics2D.C (Shu-Osher SSP-RK3)."""
-    U1 = U + dt * residual(U, dx, dy)
-    U2 = 0.75 * U + 0.25 * U1 + 0.25 * dt * residual(U1, dx, dy)
-    return U / 3.0 + 2.0 / 3.0 * U2 + 2.0 / 3.0 * dt * residual(U2, dx, dy)
+    U1 = U + dt * residual(U, dx, dy, rho, k_exp)
+    U2 = 0.75 * U + 0.25 * U1 + 0.25 * dt * residual(U1, dx, dy, rho, k_exp)
+    return U / 3.0 + 2.0 / 3.0 * U2 + 2.0 / 3.0 * dt * residual(U2, dx, dy, rho, k_exp)
 
 
-def advance(U, time, dt, dx, dy):
+def advance(U, time, dt, dx, dy, rho=None, k_exp=0.0):
     """Advance by `time` with fixed RK3 steps of at most dt (last step shortened)."""
     steps = max(1, int(np.ceil(time / dt - 1e-9)))
     h = time / steps
     for _ in range(steps):
-        U = rk3_step(U, h, dx, dy)
+        U = rk3_step(U, h, dx, dy, rho, k_exp)
     return U
+
+
+def stable_dt(dx, dy, rho_min=1.0, kappa_max=1.0):
+    """Conduction limit of the explicit step (2D, with an RK3 margin): the reaction usually
+    limits dt more (5e-4 ns at dx = 1 nm); low density raises the diffusivity kappa / rho."""
+    return 0.9 * rho_min / (2 * ALPHA * kappa_max * (1 / dx ** 2 + 1 / dy ** 2))
 
 
 def circular_hotspot(nx, ny, dx, dy, radius, T_hot, T_cold=300.0, burnt_core=False, center=None):

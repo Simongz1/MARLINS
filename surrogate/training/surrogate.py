@@ -4,6 +4,7 @@
     model = KineticsSurrogate("increment_surrogate.pt")
     T_new, Y_new = model.predict(T, Y, dt, h=(hx, hy))      # cell size in nm
     T_new, Y_new = model.predict(T, Y, dt, extent=(Lx, Ly)) # or the domain size: h = L / cells
+    T_new, Y_new = model.predict(T, Y, dt, h=h, rho=rho)    # version 3: relative density rho / RHO
     S_T, S_Y = model.rates(T, Y, dt, h=h)                   # (new - old) / dt, a residual source
 
 or, with the model cached per file,
@@ -15,6 +16,8 @@ Inputs are cell averages on a uniform grid:
   T  (nx, ny) or (nx,) for 1D, K
   Y  (3, nx, ny) or (3, nx): Y1, Y2, Y3
   dt step, ns
+  rho (version 3 models) relative density rho / RHO, same shape as T, or a number; default 1.
+      Versions 1 and 2 have no density input and warn if rho is not 1.
 numpy in -> numpy out, torch in -> torch out (same dtype and device as T). The grid shape
 comes from the arrays; the physical cell size cannot (an array has no length), so pass h or
 extent. Pass the current values every call: after a shock compresses the domain, the new h
@@ -47,7 +50,7 @@ class KineticsSurrogate:
         self.device = torch.device(device)
         self.version = cfg.get("model_version", 1)
         self.model = Stepper(cfg["width"], cfg["depth"], cfg["dt_ref"], cfg["h_ref"],
-                             version=self.version).to(self.device)
+                             version=self.version, k_exp=cfg.get("k_exp", 0.0)).to(self.device)
         self.model.load_state_dict(checkpoint["model"])
         self.model.eval()
         self.dt_min = cfg["dt_range"][0]
@@ -77,7 +80,7 @@ class KineticsSurrogate:
             warnings.warn(message, stacklevel=3)
 
     @torch.no_grad()
-    def predict(self, T, Y, dt, h=None, extent=None):
+    def predict(self, T, Y, dt, h=None, extent=None, rho=None):
         """(T, Y) cell averages at t -> (T, Y) at t + dt. See the module docstring."""
         if dt <= 0:
             raise ValueError("dt must be positive")
@@ -100,8 +103,21 @@ class KineticsSurrogate:
                 self._warn(("h", value), f"cell size {value:g} nm is outside the trained {lo:g}-{hi:g} nm")
 
         U = U.to(self.device, torch.float32)[None]
+        if rho is not None:
+            r = torch.as_tensor(np.asarray(rho) if not torch.is_tensor(rho) else rho).to(self.device, torch.float32)
+            if r.dim() > 0:
+                if tuple(r.shape) != tuple(T_t.shape):
+                    raise ValueError(f"rho must be a number or have the shape of T {tuple(T_t.shape)}; got {tuple(r.shape)}")
+                if one_d:
+                    r = r[..., None]
+                r = r[None]
+            if self.version < 3:
+                if not torch.allclose(r, torch.ones_like(r)):
+                    self._warn("rho", f"this version {self.version} model has no density input; rho is ignored")
+                r = None
+            rho = r
         if dt < self.dt_min:
-            U_new = U + (dt / self.dt_min) * (self.model(U, self.dt_min, hx, hy) - U)
+            U_new = U + (dt / self.dt_min) * (self.model(U, self.dt_min, hx, hy, rho) - U)
         else:
             steps = self.substeps(dt, hx, hy, shape)
             sub = dt / steps
@@ -110,7 +126,7 @@ class KineticsSurrogate:
                            f"below the trained {self.dt_min:g} ns")
             U_new = U
             for _ in range(steps):
-                U_new = self.model(U_new, sub, hx, hy)
+                U_new = self.model(U_new, sub, hx, hy, rho)
 
         U_new = U_new[0]
         if one_d:
@@ -121,21 +137,21 @@ class KineticsSurrogate:
             return T_new.cpu().numpy().astype(dtype), Y_new.cpu().numpy().astype(dtype)
         return T_new.to(T_t.dtype).to(T_t.device), Y_new.to(Y_t.dtype).to(Y_t.device)
 
-    def rates(self, T, Y, dt, h=None, extent=None):
+    def rates(self, T, Y, dt, h=None, extent=None, rho=None):
         """Average rates over the step, (T_new - T) / dt and (Y_new - Y) / dt (K/ns, 1/ns)."""
-        T_new, Y_new = self.predict(T, Y, dt, h=h, extent=extent)
+        T_new, Y_new = self.predict(T, Y, dt, h=h, extent=extent, rho=rho)
         return (T_new - T) / dt, (Y_new - Y) / dt
 
 
 _models = {}
 
 
-def predict(T, Y, dt, h=None, extent=None, model="increment_surrogate.pt", device="cpu"):
+def predict(T, Y, dt, h=None, extent=None, model="increment_surrogate.pt", device="cpu", rho=None):
     """Module-level shortcut; loads `model` once and reuses it."""
     key = (str(model), str(device))
     if key not in _models:
         _models[key] = KineticsSurrogate(model, device)
-    return _models[key].predict(T, Y, dt, h=h, extent=extent)
+    return _models[key].predict(T, Y, dt, h=h, extent=extent, rho=rho)
 
 
 def seed_hotspots(nx, ny, hx, hy, spots, t_cold, sub=8):
@@ -261,9 +277,9 @@ def main():
                              squeeze=False, constrained_layout=True)
     Tmax = max(s[1].max() for s in snaps)
     for k, (t, Tk, Y3k) in enumerate(snaps):
-        imT = axes[k, 0].imshow(Tk.T, origin="lower", extent=extent, cmap="inferno", vmin=args.t_cold,
+        imT = axes[k, 0].imshow(Tk.T, origin="lower", extent=extent, cmap="jet", vmin=args.t_cold,
                                 vmax=Tmax, interpolation="nearest")
-        imY = axes[k, 1].imshow(Y3k.T, origin="lower", extent=extent, cmap="viridis", vmin=0, vmax=1,
+        imY = axes[k, 1].imshow(Y3k.T, origin="lower", extent=extent, cmap="jet", vmin=0, vmax=1,
                                 interpolation="nearest")
         axes[k, 0].set_ylabel(f"t = {t:.3g} ns\ny (um)")
     axes[0, 0].set_title("T (K)")

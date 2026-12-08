@@ -7,6 +7,12 @@ tensor and returns one tensor, so the exported module packs everything into a si
         (dt, hx, hy are read from cell [0, 0]; fill the planes with the same value)
     out (1, 4, nx, ny) float64: Y1, Y2, Y3, T at t + dt
 
+Version-3 checkpoints (density input) take one more channel, the relative density rho / RHO:
+
+    x   (1, 8, nx, ny) float64: channels Y1, Y2, Y3, T, rho, dt, hx, hy
+
+so the MOOSE user object has to pack rho before dt (IncrementalSurrogateUO still packs 7 channels).
+
 Units nm, ns, K. nx or ny may be 1 (1D). The sub-stepping of surrogate.py (dt above the trained
 range or the front Courant cap -> equal sub-steps; dt below dt_min -> scaled dt_min step) is
 compiled into the module, so C++ only calls forward. Boundaries are zero flux.
@@ -36,9 +42,12 @@ from train_increment import S_REF
 class Packed(torch.nn.Module):
     """Single-tensor wrapper with the sub-stepping of KineticsSurrogate.predict."""
 
-    def __init__(self, step, dt_min: float, dt_max: float, courant: float, synth_dt_max: float = 0.0):
+    def __init__(self, step, dt_min: float, dt_max: float, courant: float, synth_dt_max: float = 0.0,
+                 has_rho: bool = False):
         super().__init__()
         self.step = step
+        self.has_rho = has_rho
+        self.offset = 5 if has_rho else 4  # channel of dt
         self.dt_min, self.dt_max, self.courant, self.s_ref = dt_min, dt_max, courant, S_REF
         self.synth_dt_max = synth_dt_max  # > 0: large-cell steps were trained (version 2 synthetic data)
 
@@ -53,9 +62,10 @@ class Packed(torch.nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         U = x[:, :4].to(torch.float32)
-        dt = float(x[0, 4, 0, 0])
-        hx = float(x[0, 5, 0, 0])
-        hy = float(x[0, 6, 0, 0])
+        rho = x[:, 4:5].to(torch.float32) if self.has_rho else torch.ones_like(x[:, 3:4], dtype=torch.float32)
+        dt = float(x[0, self.offset, 0, 0])
+        hx = float(x[0, self.offset + 1, 0, 0])
+        hy = float(x[0, self.offset + 2, 0, 0])
         nx, ny = x.shape[2], x.shape[3]
         if ny == 1:
             hy = hx
@@ -71,26 +81,27 @@ class Packed(torch.nn.Module):
         if dt < dt_floor:
             # one trained step, scaled to dt (the average rate over dt_floor)
             cond[0], cond[1], cond[2] = dt_floor, hx, hy
-            U_new = U + (dt / dt_floor) * (self.step(U, cond) - U)
+            U_new = U + (dt / dt_floor) * (self.step(U, cond, rho) - U)
         else:
             steps = max(1, math.ceil(dt / self.dt_max - 1e-9),
                         math.ceil(self.s_ref * dt / (self.courant * h_min) - 1e-9))
             cond[0], cond[1], cond[2] = dt / steps, hx, hy
             U_new = U
             for _ in range(steps):
-                U_new = self.step(U_new, cond)
+                U_new = self.step(U_new, cond, rho)
         return U_new.to(x.dtype)
 
 
 class Step(torch.nn.Module):
-    """One network step with (dt, hx, hy) as a tensor, so tracing keeps them as inputs."""
+    """One network step with (dt, hx, hy) as a tensor, so tracing keeps them as inputs.
+    rho (1, 1, nx, ny) is passed to version-3 models and unused by older ones."""
 
     def __init__(self, model):
         super().__init__()
         self.model = model
 
-    def forward(self, U, cond):
-        return self.model(U, cond[0:1], cond[1:2], cond[2:3])
+    def forward(self, U, cond, rho):
+        return self.model(U, cond[0:1], cond[1:2], cond[2:3], rho if self.model.version >= 3 else None)
 
 
 def main():
@@ -103,10 +114,11 @@ def main():
     output = args.output or args.checkpoint.with_name(args.checkpoint.stem + "_ts.pt")
 
     sur = KineticsSurrogate(args.checkpoint)
-    example = (torch.rand(1, 4, 24, 16), torch.tensor([sur.dt_min, 32.0, 32.0]))
+    has_rho = sur.version >= 3
+    example = (torch.rand(1, 4, 24, 16), torch.tensor([sur.dt_min, 32.0, 32.0]), 0.7 + 0.5 * torch.rand(1, 1, 24, 16))
     traced = torch.jit.trace(Step(sur.model), example, check_trace=False)
     synth = 0.0 if args.no_dt_floor or not sur.cfg.get("synth_h") else float(sur.cfg["synth_dt_max"])
-    packed = Packed(traced, float(sur.dt_min), float(sur.dt_max), float(sur.courant), synth)
+    packed = Packed(traced, float(sur.dt_min), float(sur.dt_max), float(sur.courant), synth, has_rho)
     module = torch.jit.script(packed)
     module.save(str(output))
     loaded = torch.jit.load(str(output))
@@ -121,26 +133,29 @@ def main():
         Y1 = torch.rand(nx, ny, generator=gen, dtype=torch.float64)
         Y2 = (1 - Y1) * torch.rand(nx, ny, generator=gen, dtype=torch.float64)
         Y = torch.stack([Y1, Y2, 1 - Y1 - Y2])
+        rho = (0.7 + 0.5 * torch.rand(nx, ny, generator=gen, dtype=torch.float64)) if has_rho else None
         # reference: surrogate.py, with the same cell-size floor applied outside it
         floor = packed.floor(h)
         dt_call = max(dt, floor)
         if ny == 1:
-            T_ref, Y_ref = sur.predict(T[:, 0], Y[:, :, 0], dt_call, h=h)
+            T_ref, Y_ref = sur.predict(T[:, 0], Y[:, :, 0], dt_call, h=h, rho=None if rho is None else rho[:, 0])
             T_ref, Y_ref = T_ref[:, None], Y_ref[..., None]
         else:
-            T_ref, Y_ref = sur.predict(T, Y, dt_call, h=h)
+            T_ref, Y_ref = sur.predict(T, Y, dt_call, h=h, rho=rho)
         if dt < floor:
             T_ref = T + (dt / floor) * (T_ref - T)
             Y_ref = Y + (dt / floor) * (Y_ref - Y)
-        x = torch.cat([Y, T[None], torch.full((3, nx, ny), 0.0, dtype=torch.float64)])[None]
-        x[0, 4], x[0, 5], x[0, 6] = dt, h, h
+        extra = [rho[None]] if has_rho else []
+        x = torch.cat([Y, T[None]] + extra + [torch.full((3, nx, ny), 0.0, dtype=torch.float64)])[None]
+        o = packed.offset
+        x[0, o], x[0, o + 1], x[0, o + 2] = dt, h, h
         out = loaded(x)[0]
         err_T = (out[3] - T_ref).abs().max().item()
         err_Y = (out[:3] - Y_ref).abs().max().item()
         worst = max(worst, err_T / 1000, err_Y)
         print(f"  {nx:3d} x {ny:3d}, h {h:g} nm, dt {dt:.3g} ns (floor {floor:.3g}): "
               f"max |dT| {err_T:.2e} K, max |dY| {err_Y:.2e}")
-    print(f"{output}: TorchScript, input (1, 7, nx, ny) float64 -> (1, 4, nx, ny); "
+    print(f"{output}: TorchScript, input (1, {8 if has_rho else 7}, nx, ny) float64 -> (1, 4, nx, ny); "
           f"dt_min {sur.dt_min:g} ns, dt_max {sur.dt_max:g} ns, h trained {sur.h_range[0]:g}-{sur.h_range[1]:g} nm")
     if worst > 1e-4:
         raise SystemExit("exported module differs from surrogate.py")

@@ -37,6 +37,26 @@ the heat of reaction released. Zero flux on the domain boundary; species sum and
 exactly; no heat without reaction. (Version 1 used an unbounded additive learned flux, which
 could carry heat from cold to hot and drifted out of bounds; surrogate.py still loads it.)
 
+Version 3 adds the relative density rho / RHO as an input channel (log rho), one value per cell,
+constant in time. Density changes the physics through the energy balance
+rho cv dT/dt = div(k grad T) + rho Q w (fd_kinetics.py), with k = K_COND (rho / RHO)^--k-exp:
+  - heat storage: a cell's temperature change is its energy change divided by rho,
+  - conduction: face conductance from the harmonic mean of k, prior alpha dt k_f / (h^2 rho_f),
+  - heat generation: per volume it scales with rho, so a dense cell next to a light one heats it more.
+The update is written for the energy rho T: face fluxes are G_f (T_j - T_i) with
+G_f = rho_f lam / (1 + 4 lam), rho_f = min of the two cells, so energy is conserved exactly and every
+cell still moves by a convex combination of its neighbours (G_f / rho_i <= 1/4). With rho = 1 this is
+exactly version 2. Coarse training targets are mass-weighted: Y and T are averaged with weight rho.
+Fine FD runs get a uniform or smoothly varying random density (--rho-range, --rho-uniform-fraction,
+--rho-length), and the synthetic large-cell fronts are 1D fronts at --profile-densities densities.
+
+Microstructures (--microstructures DIR): FD runs instead take density and background temperature
+from structures made by the matiatom generator (microstructures.py; --generate-microstructures N
+makes them first). Each run cuts a random window of one structure onto the fine grid (density /
+--rho-ref is the relative density, temperature.csv the background, replacing --t-cold) and adds the
+usual random hotspot (disc or slab, unreacted or burnt). With more structures than --holdout, the
+last --holdout structures are kept for the held-out runs only.
+
 Training windows of up to --rollout steps feed the network its own output, each sample with
 its own dt, plus a consistency loss step(dt1 + dt2) == step(dt1) step(dt2). dt is capped per
 cell size so a front at S_REF crosses at most --courant cells per step (the network sees depth
@@ -51,6 +71,9 @@ Units nm, ns, K; 1 nm/ns = 1 m/s.
 import argparse
 import itertools
 import math
+import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -60,6 +83,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import fd_kinetics as fd
+import microstructures as micro
 
 T_REF = 300.0      # K, normalization offset
 T_SCALE = 1000.0   # K, normalization scale and T loss scale
@@ -70,7 +94,8 @@ HEAT_CORRECTION = 0.2  # largest relative correction of the heat of reaction (Q 
 S_REF = 75.0       # nm/ns, front speed used for the Courant numbers
 DELTA = fd.ALPHA / S_REF  # nm, flame length scale alpha / S
 MODEL_KIND = "increment"
-MODEL_VERSION = 2
+MODEL_VERSION = 3
+RHO_MIN = 1e-3     # relative density floor (avoids division by zero in empty cells)
 
 
 def parse_args():
@@ -95,6 +120,35 @@ def parse_args():
     g.add_argument("--max-aspect", type=float, default=2.0, help="largest hx/hy of a cell (FD and synthetic)")
     g.add_argument("--gen-device", default="cpu", help="device for the float64 FD runs (cpu or cuda)")
     g.add_argument("--data", type=Path, help="cache file: loaded if it exists, else written after generation")
+    g = p.add_argument_group("density (version 3)")
+    g.add_argument("--rho-range", type=float, nargs=2, default=[0.7, 1.2],
+                   help="relative density rho / RHO drawn for the training fields")
+    g.add_argument("--rho-uniform-fraction", type=float, default=0.3,
+                   help="fraction of FD runs with one uniform density; the rest get a smooth random field")
+    g.add_argument("--rho-length", type=float, nargs=2, default=[5.0, 60.0],
+                   help="correlation length of the random density fields, nm (log-uniform)")
+    g.add_argument("--k-exp", type=float, default=0.0,
+                   help="conductivity k = K_COND (rho / RHO)^k_exp; 0 = constant k (as in the mechanics solvers)")
+    g = p.add_argument_group("microstructures (matiatom generator, see microstructures.py)")
+    g.add_argument("--microstructures", type=Path,
+                   help="folder of generator outputs (subfolders with density.csv, temperature.csv)")
+    g.add_argument("--generate-microstructures", type=int, default=0,
+                   help="first make this many structures in --microstructures (existing ones are kept)")
+    g.add_argument("--micro-python", default=sys.executable,
+                   help="python for the generator (needs scipy and meshio)")
+    g.add_argument("--micro-size", type=int, help="generator cells per side (default: --n x --dx / --micro-cell-nm)")
+    g.add_argument("--micro-cell-nm", type=float, default=1.0, help="length of one generator cell, nm")
+    g.add_argument("--micro-up", type=float, nargs=2, default=[1.5, 3.0],
+                   help="particle speed range for generation, km/s (sets the background temperature and density)")
+    g.add_argument("--micro-workers", type=int, default=os.cpu_count() or 1)
+    g.add_argument("--micro-grain-density", type=float, default=1820.0, help="RDX grain density for generation, kg/m^3")
+    g.add_argument("--micro-pore-density", type=float, default=0.95 * 1820.0, help="pore density for generation, kg/m^3")
+    g.add_argument("--micro-fraction", type=float, default=1.0,
+                   help="fraction of FD runs on a microstructure (the rest use the random density fields)")
+    g.add_argument("--micro-temperature", choices=["file", "uniform"], default="file",
+                   help="background temperature: the structure's temperature.csv, or uniform in --t-cold")
+    g.add_argument("--rho-ref", type=float, default=1820.0,
+                   help="density of relative density 1, kg/m^3 (the RDX density of the kinetics)")
     g = p.add_argument_group("B: synthetic large-cell fronts")
     g.add_argument("--synth-fraction", type=float, default=0.5, help="fraction of batches from synthetic fronts (0: off)")
     g.add_argument("--synth-h", type=float, nargs=2, default=[64.0, 4000.0], help="cell size range, nm (log-uniform)")
@@ -102,9 +156,11 @@ def parse_args():
     g.add_argument("--synth-cells", type=int, default=32, help="cells per side scored (plus depth cells of margin)")
     g.add_argument("--synth-sub", type=int, default=8, help="sub-samples per cell side for the box averages")
     g.add_argument("--profiles", type=int, default=4, help="1D traveling fronts across --t-cold")
+    g.add_argument("--profile-densities", type=int, default=3,
+                   help="densities across --rho-range for the 1D fronts (profiles x densities fronts in all)")
     g.add_argument("--profile-length", type=float, default=800.0, help="1D FD domain for the profiles, nm")
     g = p.add_argument_group("model and training")
-    g.add_argument("--width", type=int, default=48)
+    g.add_argument("--width", type=int, default=53, help="channels of each conv layer (version 2 used 48)")
     g.add_argument("--depth", type=int, default=6, help="3x3 conv layers (receptive field: depth cells per side)")
     g.add_argument("--dt-range", type=float, nargs=2, default=[0.005, 0.5], help="FD training steps, ns")
     g.add_argument("--dt-ref", type=float, default=0.05, help="reference step for normalization, ns")
@@ -120,6 +176,9 @@ def parse_args():
     g.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     g.add_argument("--seed", type=int, default=0)
     g.add_argument("--out", type=Path, default=Path("increment_surrogate.pt"))
+    g.add_argument("--loss-csv", type=Path,
+                   help="training loss per epoch (default: <out without .pt>_loss.csv); rewritten every "
+                        "1/20 of the epochs, so it can be read during training")
     return p.parse_args()
 
 
@@ -137,6 +196,31 @@ def restrict(U, fx, fy):
     lead = U.shape[:-3]
     x = F.avg_pool2d(U.reshape(-1, *U.shape[-3:]), (fx, fy))
     return x.reshape(*lead, *x.shape[-3:])
+
+
+def restrict_state(U, rho, fx, fy):
+    """Mass-weighted box average: rho (..., nx, ny) -> coarse rho (..., 1, nx/fx, ny/fy); Y and T averaged with weight rho
+    (the cell's mass fractions and the temperature of its energy, cv being constant)."""
+    lead = U.shape[:-3]
+    r = rho.reshape(-1, 1, *rho.shape[-2:])
+    rc = F.avg_pool2d(r, (fx, fy))
+    Uc = F.avg_pool2d(U.reshape(-1, *U.shape[-3:]) * r, (fx, fy)) / rc
+    return Uc.reshape(*lead, *Uc.shape[-3:]), rc.reshape(*lead, 1, *rc.shape[-2:])
+
+
+def random_density(rng, n, dx, args):
+    """Relative density on the fine grid: uniform, or a smooth Gaussian random field whose
+    values span a random sub-interval of --rho-range."""
+    lo, hi = args.rho_range
+    if rng.uniform() < args.rho_uniform_fraction or lo == hi:
+        return np.full((n, n), rng.uniform(lo, hi)), "uniform"
+    ell = log_uniform(rng, *args.rho_length)
+    k = 2 * np.pi * np.fft.fftfreq(n, d=dx)
+    kk = k[:, None] ** 2 + k[None, :] ** 2
+    field = np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((n, n))) * np.exp(-0.5 * kk * ell ** 2)))
+    field = (field - field.min()) / max(field.max() - field.min(), 1e-12)
+    a, b = np.sort(rng.uniform(lo, hi, 2))
+    return a + (b - a) * field, f"random l = {ell:.0f} nm"
 
 
 def normalize(U):
@@ -170,27 +254,44 @@ def initial_state(n, dx, radius, t_hot, t_cold, burnt, planar, center):
     return U
 
 
-def run_trajectory(args, rng, shapes):
-    """One hotspot; for every box shape, coarse snapshots every dt_snap."""
+def run_trajectory(args, rng, shapes, structures=()):
+    """One hotspot (on a microstructure window when structures are given); for every box shape,
+    coarse snapshots every dt_snap."""
     n, dx = args.n, args.dx
     radius = rng.uniform(*args.radius)
     burnt = rng.uniform() < args.burnt_fraction
     planar = rng.uniform() < args.planar_fraction
     t_hot = rng.uniform(*(args.t_hot_burnt if burnt and args.t_hot_burnt else args.t_hot))
     t_cold = rng.uniform(*args.t_cold)
+    ms = structures[rng.integers(len(structures))] if len(structures) and rng.uniform() < args.micro_fraction else None
+    if ms is not None:
+        window = micro.sample(ms, n, dx, rng, args.micro_cell_nm)
+        rho_np, rho_kind = window["density"] / args.rho_ref, f"microstructure {ms['name']}"
+        if args.micro_temperature == "file":
+            t_cold = window["temperature"]
     # random position inside the largest box, so fronts sit anywhere relative to cell edges
     center = tuple(rng.uniform(-0.5, 0.5, size=2) * max(args.factors) * dx)
+    if ms is None:
+        rho_np, rho_kind = random_density(rng, n, dx, args)
     U = torch.tensor(initial_state(n, dx, radius, t_hot, t_cold, burnt, planar, center),
                      dtype=torch.float64, device=args.gen_device)
-    coarse = {s: [restrict(U, *s).float().cpu()] for s in shapes}
+    rho = torch.tensor(rho_np, dtype=torch.float64, device=args.gen_device)
+    limit = fd.stable_dt(dx, dx, rho.min().item(), rho.max().item() ** args.k_exp)
+    if args.dt_fine > limit:
+        raise SystemExit(f"--dt-fine {args.dt_fine:g} ns is above the conduction limit {limit:.2e} ns "
+                         f"for density {rho.min().item():.2f}")
+    rho_c = {s: restrict_state(U, rho, *s)[1].float().cpu() for s in shapes}
+    coarse = {s: [restrict_state(U, rho, *s)[0].float().cpu()] for s in shapes}
     for k in range(1, snaps(args.t_end, args.dt_snap) + 1):
-        U = fd.advance(U, args.dt_snap, args.dt_fine, dx, dx)
+        U = fd.advance(U, args.dt_snap, args.dt_fine, dx, dx, rho, args.k_exp)
         if not torch.isfinite(U).all():
             raise RuntimeError(f"fine FD run became non-finite at t = {k * args.dt_snap} ns; lower --dt-fine")
         for s in shapes:
-            coarse[s].append(restrict(U, *s).float().cpu())
-    return {"coarse": {s: torch.stack(v) for s, v in coarse.items()}, "radius": radius, "t_hot": t_hot,
-            "t_cold": t_cold, "burnt": burnt, "planar": planar}
+            coarse[s].append(restrict_state(U, rho, *s)[0].float().cpu())
+    return {"coarse": {s: torch.stack(v) for s, v in coarse.items()}, "rho": rho_c, "rho_kind": rho_kind,
+            "rho_range": (rho.min().item(), rho.max().item()), "radius": radius, "t_hot": t_hot,
+            "t_cold": float(np.mean(t_cold)), "t_cold_range": (float(np.min(t_cold)), float(np.max(t_cold))),
+            "micro": ms["name"] if ms is not None else None, "burnt": burnt, "planar": planar}
 
 
 def load_or_generate(args, shapes):
@@ -198,6 +299,11 @@ def load_or_generate(args, shapes):
         data = torch.load(args.data)
         if abs(data["dt_snap"] - args.dt_snap) > 1e-12 or abs(data["dx"] - args.dx) > 1e-12:
             raise SystemExit(f"{args.data} was made with dt_snap {data['dt_snap']}, dx {data['dx']}; use a new --data file")
+        if any("rho" in r for r in data["train"]) and abs(data.get("k_exp", 0.0) - args.k_exp) > 1e-12:
+            raise SystemExit(f"{args.data} was made with --k-exp {data.get('k_exp', 0.0)}; use a new --data file")
+        uniform = sum("rho" not in r for r in data["train"] + data["test"])
+        if uniform:
+            print(f"{uniform} runs in {args.data} have no density (made before version 3): used as rho = 1")
         missing = [s for s in shapes if s not in data["train"][0]["coarse"]]
         if missing:
             raise SystemExit(f"{args.data} has no box shapes {missing}; use a new --data file")
@@ -208,36 +314,73 @@ def load_or_generate(args, shapes):
     print(f"generating {args.trajectories + args.holdout} runs, {len(shapes)} box shapes, "
           f"about {gb:.2f} GB of coarse snapshots", flush=True)
     rng = np.random.default_rng(args.seed)
+    train_ms, test_ms = load_structures(args)
     runs = []
     for k in range(args.trajectories + args.holdout):
         start = time.time()
-        runs.append(run_trajectory(args, rng, shapes))
+        runs.append(run_trajectory(args, rng, shapes, train_ms if k < args.trajectories else test_ms))
         r = runs[-1]
+        lo, hi = r["t_cold_range"]
+        background = f"{lo:.0f}-{hi:.0f} K" if hi - lo > 0.5 else f"{r['t_cold']:.0f} K"
         print(f"run {k + 1}/{args.trajectories + args.holdout}: {'slab' if r['planar'] else 'disc'} "
-              f"r = {r['radius']:.1f} nm, T = {r['t_hot']:.0f} K on {r['t_cold']:.0f} K"
-              f"{', burnt core' if r['burnt'] else ''}, {time.time() - start:.0f} s", flush=True)
+              f"r = {r['radius']:.1f} nm, T = {r['t_hot']:.0f} K on {background}"
+              f"{', burnt core' if r['burnt'] else ''}, rho {r['rho_range'][0]:.2f}-{r['rho_range'][1]:.2f} "
+              f"({r['rho_kind']}), {time.time() - start:.0f} s", flush=True)
     data = {"train": runs[:args.trajectories], "test": runs[args.trajectories:],
-            "dt_snap": args.dt_snap, "dx": args.dx}
+            "dt_snap": args.dt_snap, "dx": args.dx, "k_exp": args.k_exp}
     if args.data:
         torch.save(data, args.data)
     return data
 
 
+def load_structures(args):
+    """Generate (if asked) and read the microstructures; returns (training, held-out) lists."""
+    if not args.microstructures:
+        return [], []
+    if args.generate_microstructures > 0:
+        size = args.micro_size or int(round(args.n * args.dx / args.micro_cell_nm))
+        cmd = [args.micro_python, str(Path(micro.__file__)), "--out", str(args.microstructures),
+               "--count", str(args.generate_microstructures), "--size", str(size),
+               "--up", *map(str, args.micro_up), "--seed", str(args.seed), "--workers", str(args.micro_workers),
+               "--grain-density", str(args.micro_grain_density), "--pore-density", str(args.micro_pore_density)]
+        print("generating microstructures:", " ".join(cmd), flush=True)
+        subprocess.run(cmd, check=True)
+    folders = micro.find(args.microstructures)
+    if not folders:
+        raise SystemExit(f"no microstructures (folders with density.csv) in {args.microstructures}")
+    structures = [micro.load(f) for f in folders]
+    rho = np.concatenate([s["density"].ravel() for s in structures]) / args.rho_ref
+    T = np.concatenate([s["temperature"].ravel() for s in structures])
+    print(f"{len(structures)} microstructures from {args.microstructures}: rho/rho_ref {rho.min():.2f}-{rho.max():.2f}, "
+          f"background T {T.min():.0f}-{T.max():.0f} K", flush=True)
+    if rho.min() < args.rho_range[0] - 1e-6 or rho.max() > args.rho_range[1] + 1e-6:
+        print(f"note: the structures' densities are outside --rho-range {args.rho_range}, which sets the "
+              f"densities of the synthetic large-cell fronts", flush=True)
+    if args.micro_temperature == "file" and (T.min() < args.t_cold[0] - 1 or T.max() > args.t_cold[1] + 1):
+        print(f"note: the structures' temperatures are outside --t-cold {args.t_cold}, which sets the "
+              f"background of the synthetic large-cell fronts", flush=True)
+    if len(structures) > args.holdout > 0:
+        return structures[:-args.holdout], structures[-args.holdout:]
+    return structures, structures
+
+
 # ---------------------------------------------------------------- B: synthetic large-cell fronts
 
-def residual_1d(U, dx):
-    """The kinetics2D.C residual in 1D (no y direction): U (4, n) -> dU/dt."""
+def residual_1d(U, dx, rho=1.0, k_exp=0.0):
+    """The kinetics2D.C residual in 1D (no y direction), uniform relative density rho: U (4, n) -> dU/dt."""
     Y1, Y2, T = U[0], U[1], U[3]
     w1 = fd.Z1 * np.exp(-fd.E1 / (fd.R * T)) * Y1
     w2 = fd.Z2 * np.exp(-fd.E2 / (fd.R * T)) * Y2
     heat = (fd.reaction_heat(fd.A1, fd.B1, T) * w1 + fd.reaction_heat(fd.A2, fd.B2, T) * w2) / fd.CV
     heat[0] = heat[-1] = 0.0  # no reaction heating on wall nodes, as in 2D
-    return np.stack([-w1, w1 - w2, w2, fd._second_difference(T, -1, dx) + heat])
+    return np.stack([-w1, w1 - w2, w2, rho ** (k_exp - 1) * fd._second_difference(T, -1, dx) + heat])
 
 
-def traveling_front(t_cold, args):
-    """Planar front from a hot slab at x = 0, run until steady; returns its profile and speed."""
+def traveling_front(t_cold, args, rho=1.0):
+    """Planar front from a hot slab at x = 0 in material of uniform relative density rho, run until
+    steady; returns its profile and speed."""
     dx, L = args.dx, args.profile_length
+    k_exp = getattr(args, "k_exp", 0.0)
     x = np.arange(int(round(L / dx)) + 1) * dx
     U = np.zeros((4, len(x)))
     U[0] = 1.0
@@ -246,9 +389,9 @@ def traveling_front(t_cold, args):
     t, times, pos = 0.0, [], []
     while True:
         for _ in range(int(round(0.05 / h))):
-            U1 = U + h * residual_1d(U, dx)
-            U2 = 0.75 * U + 0.25 * U1 + 0.25 * h * residual_1d(U1, dx)
-            U = U / 3.0 + 2.0 / 3.0 * U2 + 2.0 / 3.0 * h * residual_1d(U2, dx)
+            U1 = U + h * residual_1d(U, dx, rho, k_exp)
+            U2 = 0.75 * U + 0.25 * U1 + 0.25 * h * residual_1d(U1, dx, rho, k_exp)
+            U = U / 3.0 + 2.0 / 3.0 * U2 + 2.0 / 3.0 * h * residual_1d(U2, dx, rho, k_exp)
         t += 0.05
         times.append(t)
         pos.append(U[2].sum() * dx)
@@ -257,7 +400,7 @@ def traveling_front(t_cold, args):
         if pos[-1] > 0.75 * L:
             break
         if t > 3 * L / 30.0:
-            raise RuntimeError(f"no steady front at T_cold = {t_cold:g} K after {t:g} ns")
+            raise RuntimeError(f"no steady front at T_cold = {t_cold:g} K, rho = {rho:g} after {t:g} ns")
     times, pos = np.array(times), np.array(pos)
     use = (pos > 0.35 * L) & (pos < 0.7 * L)
     speed = np.polyfit(times[use], pos[use], 1)[0]
@@ -266,18 +409,21 @@ def traveling_front(t_cold, args):
     u, f = u[keep], U[:, keep]
     # cumulative integral of each channel along u, for averages over a sub-sample width
     C = np.concatenate([np.zeros((4, 1)), np.cumsum(0.5 * (f[:, 1:] + f[:, :-1]) * dx, axis=1)], axis=1)
-    return {"t_cold": t_cold, "speed": speed, "u0": u[0], "du": dx, "C": C, "f_lo": f[:, 0], "f_hi": f[:, -1],
+    return {"t_cold": t_cold, "rho": rho, "speed": speed, "u0": u[0], "du": dx, "C": C, "f_lo": f[:, 0], "f_hi": f[:, -1],
             "T_burnt": f[3, 0]}
 
 
 def make_profiles(args):
     profiles = []
+    densities = np.linspace(*args.rho_range, args.profile_densities) if args.profile_densities > 1 \
+        else [float(np.mean(args.rho_range))]
     for t_cold in np.linspace(*args.t_cold, args.profiles):
-        start = time.time()
-        p = traveling_front(t_cold, args)
-        profiles.append(p)
-        print(f"1D front on {t_cold:.0f} K: {p['speed']:.1f} m/s, burnt T {p['T_burnt']:.0f} K "
-              f"({time.time() - start:.0f} s)", flush=True)
+        for rho in densities:
+            start = time.time()
+            p = traveling_front(t_cold, args, float(rho))
+            profiles.append(p)
+            print(f"1D front on {t_cold:.0f} K, rho {rho:.2f}: {p['speed']:.1f} m/s, burnt T {p['T_burnt']:.0f} K "
+                  f"({time.time() - start:.0f} s)", flush=True)
     return profiles
 
 
@@ -286,6 +432,7 @@ class Profile:
 
     def __init__(self, p, device):
         self.speed, self.t_cold, self.T_burnt = p["speed"], p["t_cold"], p["T_burnt"]
+        self.rho = p.get("rho", 1.0)
         self.u0, self.du = p["u0"], p["du"]
         self.C = torch.tensor(p["C"], dtype=torch.float32, device=device)
         self.f_lo = torch.tensor(p["f_lo"], dtype=torch.float32, device=device).view(4, 1)
@@ -367,7 +514,8 @@ def synth_batch(args, rng, profiles, K, device):
     frames = [render(geometries, profile, times[k], N, hx, hy, args.synth_sub, device) for k in range(K + 1)]
     steps = [(torch.tensor(dts[k], dtype=torch.float32, device=device), frames[k + 1],
               torch.ones(B, device=device)) for k in range(K)]
-    return {"U0": frames[0], "hx": hx, "hy": hy, "steps": steps, "dt_lo": lo, "dt_hi": hi, "crop": m}
+    rho = torch.full((B, 1, N, N), profile.rho, device=device)
+    return {"U0": frames[0], "rho": rho, "hx": hx, "hy": hy, "steps": steps, "dt_lo": lo, "dt_hi": hi, "crop": m}
 
 
 # ---------------------------------------------------------------- model
@@ -396,15 +544,28 @@ def per_sample(x, B, like):
     return x.expand(B) if x.dim() == 0 else x
 
 
-class Stepper(nn.Module):
-    """forward(U, dt, hx, hy): U (B, 4, nx, ny) = cell averages (Y1, Y2, Y3, T) -> U at t + dt.
-    dt, hx, hy are floats or (B,) tensors, in ns and nm. nx or ny may be 1 (1D)."""
+def density_field(rho, B, nx, ny, like):
+    """rho as (B, nx, ny), clamped at RHO_MIN; None -> ones (uniform reference density)."""
+    if rho is None:
+        return torch.ones(B, nx, ny, dtype=like.dtype, device=like.device)
+    rho = torch.as_tensor(rho, dtype=like.dtype, device=like.device)
+    if rho.dim() == 4:
+        rho = rho[:, 0]
+    return rho.expand(B, nx, ny).clamp(min=RHO_MIN)
 
-    def __init__(self, width, depth, dt_ref, h_ref, version=MODEL_VERSION):
+
+class Stepper(nn.Module):
+    """forward(U, dt, hx, hy, rho=None): U (B, 4, nx, ny) = cell averages (Y1, Y2, Y3, T) -> U at t + dt.
+    dt, hx, hy are floats or (B,) tensors, in ns and nm. nx or ny may be 1 (1D).
+    rho (version 3): relative density rho / RHO, (B, 1, nx, ny) or (B, nx, ny); None = 1 everywhere.
+    Versions 1 and 2 ignore it."""
+
+    def __init__(self, width, depth, dt_ref, h_ref, version=MODEL_VERSION, k_exp=0.0):
         super().__init__()
-        self.version, self.dt_ref, self.h_ref = version, dt_ref, h_ref
+        self.version, self.dt_ref, self.h_ref, self.k_exp = version, dt_ref, h_ref, k_exp
         n_cond = 3 if version == 1 else 5
-        self.convs = nn.ModuleList([conv(4 + n_cond if k == 0 else width, width) for k in range(depth)])
+        n_in = 5 if version >= 3 else 4
+        self.convs = nn.ModuleList([conv(n_in + n_cond if k == 0 else width, width) for k in range(depth)])
         self.film = FiLM(n_cond, width, depth)
         self.head = nn.Conv2d(width, 5, 1)
         nn.init.zeros_(self.head.weight)
@@ -420,11 +581,15 @@ class Stepper(nn.Module):
         return torch.stack([torch.log(dt / self.dt_ref), torch.log(S_REF * dt / hx), torch.log(S_REF * dt / hy),
                             DELTA / hx, DELTA / hy], 1)
 
-    def forward(self, U, dt, hx, hy):
+    def forward(self, U, dt, hx, hy, rho=None):
         B, _, nx, ny = U.shape
         dt, hx, hy = (per_sample(v, B, U) for v in (dt, hx, hy))
         cond = self.conditioning(dt, hx, hy)
-        x = torch.cat([normalize(U), cond.view(B, -1, 1, 1).expand(B, cond.shape[1], nx, ny)], dim=1)
+        fields = [normalize(U)]
+        if self.version >= 3:
+            rho = density_field(rho, B, nx, ny, U)
+            fields.append(torch.log(rho)[:, None])
+        x = torch.cat(fields + [cond.view(B, -1, 1, 1).expand(B, cond.shape[1], nx, ny)], dim=1)
         for layer, (gamma, beta) in zip(self.convs, self.film(cond)):
             x = F.gelu(layer(x) * (1 + gamma) + beta)
         out = self.head(x)
@@ -444,15 +609,30 @@ class Stepper(nn.Module):
             gx, gy = scale * out[:, 2], scale * out[:, 3]
             Fx = kx / denom * (T[:, :-1] - T[:, 1:]) + 0.5 * (gx[:, :-1] + gx[:, 1:])
             Fy = ky / denom * (T[:, :, :-1] - T[:, :, 1:]) + 0.5 * (gy[:, :, :-1] + gy[:, :, 1:])
-        else:
+        elif self.version == 2:
             # monotone: face conductance lam >= 0, coefficient lam / (1 + 4 lam) <= 1/4
             lam_x = kx + LAM_SCALE * F.softplus(0.5 * (out[:, 2, :-1] + out[:, 2, 1:]))
             lam_y = ky + LAM_SCALE * F.softplus(0.5 * (out[:, 3, :, :-1] + out[:, 3, :, 1:]))
             Fx = lam_x / (1 + 4 * lam_x) * (T[:, :-1] - T[:, 1:])
             Fy = lam_y / (1 + 4 * lam_y) * (T[:, :, :-1] - T[:, :, 1:])
+        else:
+            # energy form: flux of rho T with conductance G_f = rho_f lam / (1 + 4 lam), rho_f the smaller
+            # density of the two cells, lam = alpha dt k_f / (h^2 rho_f) + learned >= 0. Then G_f / rho <= 1/4
+            # for both cells (monotone) and the fluxes cancel in pairs (energy conserved).
+            kap = rho ** self.k_exp
+            k_x = 2 * kap[:, :-1] * kap[:, 1:] / (kap[:, :-1] + kap[:, 1:])
+            k_y = 2 * kap[:, :, :-1] * kap[:, :, 1:] / (kap[:, :, :-1] + kap[:, :, 1:])
+            r_x = torch.minimum(rho[:, :-1], rho[:, 1:])
+            r_y = torch.minimum(rho[:, :, :-1], rho[:, :, 1:])
+            lam_x = kx * k_x / r_x + LAM_SCALE * F.softplus(0.5 * (out[:, 2, :-1] + out[:, 2, 1:]))
+            lam_y = ky * k_y / r_y + LAM_SCALE * F.softplus(0.5 * (out[:, 3, :, :-1] + out[:, 3, :, 1:]))
+            Fx = r_x * lam_x / (1 + 4 * lam_x) * (T[:, :-1] - T[:, 1:])
+            Fy = r_y * lam_y / (1 + 4 * lam_y) * (T[:, :, :-1] - T[:, :, 1:])
         Fx = F.pad(Fx, (0, 0, 1, 1))  # zero flux through the domain boundary
         Fy = F.pad(Fy, (1, 1))
         conduction = Fx[:, :-1] - Fx[:, 1:] + Fy[:, :, :-1] - Fy[:, :, 1:]
+        if self.version >= 3:
+            conduction = conduction / rho  # energy change -> temperature change (heat capacity rho cv)
 
         heat = (fd.reaction_heat(fd.A1, fd.B1, T) * xi1 + fd.reaction_heat(fd.A2, fd.B2, T) * xi2) / fd.CV
         T_new = T + conduction + heat * (1 + HEAT_CORRECTION * torch.tanh(out[:, 4]))
@@ -502,7 +682,11 @@ def fd_batch(args, rng, runs, usable, K, device):
     if swap:
         hx, hy = hy, hx
     B = args.batch
-    series = [runs[r]["coarse"][shape] for r in rng.integers(len(runs), size=B)]
+    chosen = rng.integers(len(runs), size=B)
+    series = [runs[r]["coarse"][shape] for r in chosen]
+    rho = torch.stack([runs[r]["rho"][shape] if "rho" in runs[r] else torch.ones(1, *series[0].shape[-2:])
+                       for r in chosen])
+    rho = augment(rho, flip_x, flip_y, swap).to(device)
     position = rng.integers(0, last - m_min + 1, size=B)
 
     def frames(pos):
@@ -518,7 +702,7 @@ def fd_batch(args, rng, runs, usable, K, device):
                       frames(np.minimum(position + m, last)),
                       torch.tensor(active, dtype=torch.float32, device=device)))
         position = np.where(active, position + m, position)
-    return {"U0": U0, "hx": hx, "hy": hy, "steps": steps,
+    return {"U0": U0, "rho": rho, "hx": hx, "hy": hy, "steps": steps,
             "dt_lo": m_min * args.dt_snap, "dt_hi": m_max * args.dt_snap, "crop": 0}
 
 
@@ -529,18 +713,28 @@ def train(args, data, shapes, profiles):
     for s in shapes:
         if s not in usable:
             print(f"box {s}: Courant cap leaves no dt >= {args.dt_range[0]:g} ns; not trained")
-    model = Stepper(args.width, args.depth, args.dt_ref, args.h_ref).to(device)
+    model = Stepper(args.width, args.depth, args.dt_ref, args.h_ref, k_exp=args.k_exp).to(device)
+    print(f"model version {MODEL_VERSION}: {args.depth} conv layers x {args.width} channels, "
+          f"{sum(p.numel() for p in model.parameters()):,} parameters", flush=True)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.epochs)
     rng = np.random.default_rng(args.seed + 1)
     synth_profiles = [Profile(p, device) for p in profiles]
+    loss_csv = args.loss_csv or args.out.with_name(args.out.stem + "_loss.csv")
+    history = []
+
+    def write_history():
+        with open(loss_csv, "w") as f:
+            f.write("epoch,source,rollout,hx_nm,hy_nm,lr,rollout_loss,consistency_loss,loss\n")
+            for row in history:
+                f.write(",".join(f"{v:.6g}" if isinstance(v, float) else str(v) for v in row) + "\n")
 
     for epoch in range(1, args.epochs + 1):
         K = min(args.rollout, 1 + (args.rollout - 1) * 2 * (epoch - 1) // max(1, args.epochs))
         synthetic = synth_profiles and rng.uniform() < args.synth_fraction
         batch = synth_batch(args, rng, synth_profiles, K, device) if synthetic else \
             fd_batch(args, rng, data["train"], usable, K, device)
-        hx, hy, crop = batch["hx"], batch["hy"], batch["crop"]
+        hx, hy, crop, rho = batch["hx"], batch["hy"], batch["crop"], batch["rho"]
         U0 = batch["U0"]
         if args.noise_T > 0:
             U0 = U0.clone()
@@ -548,9 +742,11 @@ def train(args, data, shapes, profiles):
 
         U, loss = U0, 0.0
         for dts, target, active in batch["steps"]:
-            U = model(U, dts, hx, hy)
+            U = model(U, dts, hx, hy, rho)
             loss = loss + field_loss(U, target, active, crop)
         loss = loss / K
+        rollout_loss = loss.item()
+        consistency_loss = float("nan")
 
         lo, hi = batch["dt_lo"], batch["dt_hi"]
         if args.consistency > 0 and 2 * lo <= hi:
@@ -558,9 +754,13 @@ def train(args, data, shapes, profiles):
             d1 = log_uniform(rng, lo, hi / 2, B)
             d2 = np.array([log_uniform(rng, lo, hi - a) for a in d1])
             d1, d2 = (torch.tensor(a, dtype=torch.float32, device=device) for a in (d1, d2))
-            loss = loss + args.consistency * field_loss(model(model(U0, d1, hx, hy), d2, hx, hy),
-                                                        model(U0, d1 + d2, hx, hy), crop=crop)
+            consistency = field_loss(model(model(U0, d1, hx, hy, rho), d2, hx, hy, rho),
+                                     model(U0, d1 + d2, hx, hy, rho), crop=crop)
+            consistency_loss = consistency.item()
+            loss = loss + args.consistency * consistency
 
+        history.append((epoch, "synthetic" if synthetic else "FD", K, float(hx), float(hy),
+                        float(opt.param_groups[0]["lr"]), rollout_loss, consistency_loss, loss.item()))
         opt.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -568,7 +768,11 @@ def train(args, data, shapes, profiles):
         sched.step()
         if epoch % max(1, args.epochs // 20) == 0 or epoch == 1:
             print(f"epoch {epoch:5d}  rollout {K:2d}  {'synthetic' if synthetic else 'FD':9s} "
-                  f"h {hx:7.1f} x {hy:7.1f} nm  loss {loss.item():.3e}", flush=True)
+                  f"h {hx:7.1f} x {hy:7.1f} nm  rho {rho.min().item():.2f}-{rho.max().item():.2f}  "
+                  f"loss {loss.item():.3e}", flush=True)
+            write_history()
+    write_history()
+    print(f"loss history: {loss_csv}")
     return model
 
 
@@ -593,12 +797,16 @@ def evaluate(args, data, shapes, model):
     m_min = snaps(args.dt_range[0], args.dt_snap)
     for k, run in enumerate(data["test"] or data["train"][:1]):
         print(f"\nheld-out run {k + 1}: {'slab' if run['planar'] else 'disc'} r0 = {run['radius']:.1f} nm, "
-              f"T0 = {run['t_hot']:.0f} K on {run['t_cold']:.0f} K{', burnt core' if run['burnt'] else ''}")
+              f"T0 = {run['t_hot']:.0f} K on {run['t_cold']:.0f} K{', burnt core' if run['burnt'] else ''}"
+              + (f", rho {run['rho_range'][0]:.2f}-{run['rho_range'][1]:.2f} ({run['rho_kind']})" if "rho" in run else "")
+              + (f", background {run['t_cold_range'][0]:.0f}-{run['t_cold_range'][1]:.0f} K" if "t_cold_range" in run else ""))
         for shape in (s for s in shapes if s[0] == s[1]):
             m_max = max_multiple(args, shape)
             if m_max < m_min:
                 continue
             h = shape[0] * args.dx
+            rho = run["rho"][shape][None].to(device) if "rho" in run else None
+            rho_fd = rho[:, 0].double().cpu() if rho is not None else None
             half = args.n * args.dx / (2 if run["planar"] else math.sqrt(math.pi))
             for m in sorted({m_min, int(round(math.sqrt(m_min * m_max))), m_max}):
                 dt = m * args.dt_snap
@@ -608,8 +816,8 @@ def evaluate(args, data, shapes, model):
                 times, p_ref, p_net, p_fd = [], [], [], []
                 for s in range(len(ref)):
                     if s > 0:
-                        U = model(U, dt, h, h)
-                        Ufd = fd.advance(Ufd, dt, args.dt_fine, h, h)
+                        U = model(U, dt, h, h, rho)
+                        Ufd = fd.advance(Ufd, dt, args.dt_fine, h, h, rho_fd, args.k_exp)
                     times.append(s * dt)
                     p_ref.append(front_position(ref[s:s + 1], h, h, run["planar"]).item())
                     p_net.append(front_position(U.cpu(), h, h, run["planar"]).item())
@@ -627,8 +835,9 @@ def evaluate(args, data, shapes, model):
 def evaluate_large(args, profiles, model, cells=48, hs=(128.0, 500.0, 2000.0), courants=(0.1, 1.0)):
     """Synthetic growing disc on large cells: network front speed and T range vs the 1D front."""
     device = torch.device(args.device)
-    p = Profile(profiles[0], device)
-    print(f"\nlarge cells, burning disc on {p.t_cold:.0f} K (1D front {p.speed:.1f} m/s, burnt T {p.T_burnt:.0f} K):")
+    p = Profile(min(profiles, key=lambda q: (abs(q.get("rho", 1.0) - 1.0), q["t_cold"])), device)
+    print(f"\nlarge cells, burning disc on {p.t_cold:.0f} K, rho {p.rho:.2f} "
+          f"(1D front {p.speed:.1f} m/s, burnt T {p.T_burnt:.0f} K):")
     for h in hs:
         D = cells * h
         r0 = 6 * h
@@ -639,7 +848,7 @@ def evaluate_large(args, profiles, model, cells=48, hs=(128.0, 500.0, 2000.0), c
             steps = int(math.ceil(12 * h / (p.speed * dt)))  # radius 6h -> 18h
             V, times, radius = U, [0.0], [front_position(U, h, h, False).item()]
             for s in range(1, steps + 1):
-                V = model(V, dt, h, h)
+                V = model(V, dt, h, h, p.rho)
                 times.append(s * dt)
                 radius.append(front_position(V, h, h, False).item())
             print(f"  h = {h:6g} nm, dt = {dt:7.3g} ns (front Courant {C:g}, {steps} steps): network "
@@ -668,7 +877,7 @@ def main():
                 "args": {**vars(args), "out": str(args.out), "data": str(args.data),
                          "model_kind": MODEL_KIND, "model_version": MODEL_VERSION,
                          "h_range": h_range, "dt_max": dt_max,
-                         "front_speeds": {p["t_cold"]: p["speed"] for p in profiles}}}, args.out)
+                         "front_speeds": {(p["t_cold"], p["rho"]): p["speed"] for p in profiles}}}, args.out)
     print(f"saved {args.out}")
     evaluate(args, data, shapes, model)
     if profiles:

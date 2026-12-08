@@ -55,6 +55,9 @@ ADComputeIntPValRDXMISTERnetInteger::validParams()
 
   //add possible paramters for the us-up coefficients
   params.addParam<std::vector<Real>>("us_up_coeffs", {-0.286, 1.640, 1.249391, 5.575975}, "the coefficients for the polynomial fitting of the us-up relation from larger degree to smaller degree");
+
+  //add a parameter for the wait time for tracking the shock front
+  params.addParam<Real>("tracking_wait_length", 3.0, "number of elements to wait for the shock to travel, in order to determine the shock location.");
   return params;
 }
 
@@ -111,7 +114,8 @@ ADComputeIntPValRDXMISTERnetInteger::ADComputeIntPValRDXMISTERnetInteger(
     _distribution_upper(nullptr),
     _tau_react_scaling(getParam<Real>("tau_react_scaling")),
     //get parameters for us-up
-    _coeffs(getParam<std::vector<Real>>("us_up_coeffs"))
+    _coeffs(getParam<std::vector<Real>>("us_up_coeffs")),
+    _wait_length(getParam<Real>("tracking_wait_length"))
 { 
   /////////////////////////////////////////////////////////
 
@@ -230,7 +234,7 @@ ADComputeIntPValRDXMISTERnetInteger::computeQpProperties()
   _us[_qp] = computeUs(v_norm, _coeffs);
   
   //declare rate for shock tracking
-  _rate_tracking[_qp] = (v_norm > _thr_v) ? _us[_qp] / (3 * _h) : ADReal(0.); //this is the time it takes for the shock to travel 3 elements
+  _rate_tracking[_qp] = (v_norm > _thr_v) ? _us[_qp] / (_wait_length * _h) : ADReal(0.); //this is the time it takes for the shock to travel 3 elements
   //form call condition by evaluating when v is equal to a
 
   //LOGIC:

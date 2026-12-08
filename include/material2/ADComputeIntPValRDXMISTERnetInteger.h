@@ -76,6 +76,7 @@ protected:
 
   const Real _tau_react_scaling;
   const std::vector<Real> _coeffs;
+  const Real _wait_length;
 
   /////////////////////////////////
 
