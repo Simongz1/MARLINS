@@ -4,6 +4,7 @@
 #include "libmesh/mesh_tools.h"
 
 #include <cmath>
+#include <limits>
 
 #ifdef MOOSE_LIBTORCH_ENABLED
 #include <torch/torch.h>
@@ -37,6 +38,15 @@ IncrementalSurrogateUO::validParams()
                        "MISTERnet window closes");
   params.addParam<Real>("window_threshold", 0.5, "Threshold for window_indicator");
   params.addParam<bool>("clamp_species", true, "Clamp the network's Y inputs to [0, 1]");
+  params.addCoupledVar("density",
+                       "Density (CONSTANT MONOMIAL), required by version-3 (density-conditioned) models "
+                       "and refused by older ones; the network gets density / reference_density");
+  params.addRangeCheckedParam<Real>("reference_density", 1.82, "reference_density > 0",
+                                    "Density of bulk RDX in the units of the density variable "
+                                    "(1.82 for um-ns-GPa, i.e. g/cm^3; 1820 for kg/m^3)");
+  params.addParam<std::vector<Real>>("relative_density_bounds", std::vector<Real>{0.7, 1.2},
+                                     "Clamp density / reference_density to [min, max] before the "
+                                     "network (default: the trained range of train_increment.py)");
   ExecFlagEnum & exec = params.set<ExecFlagEnum>("execute_on");
   exec = EXEC_TIMESTEP_BEGIN;
   return params;
@@ -52,6 +62,9 @@ IncrementalSurrogateUO::IncrementalSurrogateUO(const InputParameters & parameter
     _num_threads(getParam<unsigned int>("num_threads")),
     _mask_threshold(getParam<Real>("mask_threshold")),
     _clamp_species(getParam<bool>("clamp_species")),
+    _reference_density(getParam<Real>("reference_density")),
+    _rho_min(getParam<std::vector<Real>>("relative_density_bounds").at(0)),
+    _rho_max(getParam<std::vector<Real>>("relative_density_bounds").back()),
     _T_old(coupledValueOld("temperature")),
     _Y1_old(coupledValueOld("Y1")),
     _Y2_old(coupledValueOld("Y2")),
@@ -59,6 +72,9 @@ IncrementalSurrogateUO::IncrementalSurrogateUO(const InputParameters & parameter
     _mask(isCoupled("mask") ? &coupledValue("mask") : nullptr),
     _inactive(isCoupled("window_indicator") ? &coupledValue("window_indicator") : nullptr),
     _inactive_threshold(getParam<Real>("window_threshold")),
+    _density(isCoupled("density") ? &coupledValue("density") : nullptr),
+    _model_density(false),
+    _warned_density(false),
     _xmin(0),
     _ymin(0),
     _hx(0),
@@ -66,12 +82,27 @@ IncrementalSurrogateUO::IncrementalSurrogateUO(const InputParameters & parameter
     _ready(false)
 {
 #ifdef MOOSE_LIBTORCH_ENABLED
+  unsigned int has_rho = 0;
   if (processor_id() == 0)
   {
     _model = std::make_shared<Moose::TorchScriptModule>(getParam<FileName>("model_file"));
     _model->eval();
     torch::set_num_threads(_num_threads);
+    // export_torchscript.py stores has_rho on version-3 modules; older exports lack the attribute
+    has_rho = _model->hasattr("has_rho") && _model->attr("has_rho").toBool();
   }
+  _communicator.broadcast(has_rho);
+  _model_density = has_rho;
+  if (getParam<std::vector<Real>>("relative_density_bounds").size() != 2 || _rho_min <= 0 ||
+      _rho_max < _rho_min)
+    paramError("relative_density_bounds", "give two values 0 < min <= max");
+  if (_model_density && !_density)
+    paramError("model_file",
+               "this model takes a density channel (version 3): couple the density variable");
+  if (!_model_density && _density)
+    paramError("density",
+               "this model has no density channel (version 1/2, or exported before version 3): "
+               "remove density or export a version-3 model");
 #else
   mooseError("IncrementalSurrogateUO needs MOOSE configured with --with-libtorch");
 #endif
@@ -135,7 +166,7 @@ IncrementalSurrogateUO::gridIndex(const Elem * elem) const
 void
 IncrementalSurrogateUO::initialize()
 {
-  _state.assign(6 * _n, 0.0);
+  _state.assign(7 * _n, 0.0);
 }
 
 void
@@ -151,6 +182,7 @@ IncrementalSurrogateUO::execute()
   const bool switched_off = _inactive && (*_inactive)[0] >= _inactive_threshold;
   _state[4 * _n + k] = (masked || switched_off) ? 0.0 : 1.0;
   _state[5 * _n + k] = 1.0;
+  _state[6 * _n + k] = _density ? (*_density)[0] / _reference_density : 1.0;
 }
 
 void
@@ -180,7 +212,12 @@ IncrementalSurrogateUO::finalize()
 
 #ifdef MOOSE_LIBTORCH_ENABLED
     // input (1, 7, nx, ny): Y1, Y2, Y3, T, dt [ns], hx [nm], hy [nm]
-    std::vector<double> x(7 * _n);
+    // version 3 (1, 8, nx, ny): Y1, Y2, Y3, T, rho / reference_density, dt [ns], hx [nm], hy [nm]
+    const unsigned int channels = _model_density ? 8 : 7;
+    const unsigned int o = _model_density ? 5 : 4; // channel of dt
+    std::vector<double> x(channels * _n);
+    unsigned int clamped = 0;
+    Real rho_lo = std::numeric_limits<Real>::max(), rho_hi = -rho_lo;
     for (unsigned int k = 0; k < _n; ++k)
     {
       for (unsigned int s = 0; s < 3; ++s)
@@ -189,13 +226,31 @@ IncrementalSurrogateUO::finalize()
         x[s * _n + k] = _clamp_species ? std::min(1.0, std::max(0.0, y)) : y;
       }
       x[3 * _n + k] = _state[k];
-      x[4 * _n + k] = dt * _time_scale;
-      x[5 * _n + k] = _hx * _length_scale;
-      x[6 * _n + k] = _hy * _length_scale;
+      if (_model_density)
+      {
+        const Real r = _state[6 * _n + k];
+        rho_lo = std::min(rho_lo, r);
+        rho_hi = std::max(rho_hi, r);
+        const Real rc = std::min(_rho_max, std::max(_rho_min, std::isfinite(r) ? r : 1.0));
+        clamped += rc != r;
+        x[4 * _n + k] = rc;
+      }
+      x[o * _n + k] = dt * _time_scale;
+      x[(o + 1) * _n + k] = _hx * _length_scale;
+      x[(o + 2) * _n + k] = _hy * _length_scale;
+    }
+    if (clamped && !_warned_density)
+    {
+      _console << COLOR_YELLOW << name() << ": " << clamped << " of " << _n
+               << " cells have density / reference_density outside relative_density_bounds ["
+               << _rho_min << ", " << _rho_max << "] (range " << rho_lo << " - " << rho_hi
+               << "); clamped. Printed once." << COLOR_DEFAULT << std::endl;
+      _warned_density = true;
     }
     torch::NoGradGuard no_grad;
     const auto input =
-        torch::from_blob(x.data(), {1, 7, long(_nx), long(_ny)}, torch::kFloat64).clone();
+        torch::from_blob(x.data(), {1, long(channels), long(_nx), long(_ny)}, torch::kFloat64)
+            .clone();
     const auto output = _model->forward(input).to(torch::kFloat64).contiguous();
     if (output.numel() != 4 * long(_n))
       mooseError("IncrementalSurrogateUO: the model returned ", output.numel(), " values, expected ",

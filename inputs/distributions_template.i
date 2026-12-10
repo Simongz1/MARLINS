@@ -84,6 +84,8 @@ nu = 0.24
   {Z_DISPLACEMENT}
 
   [temperature]
+    order = CONSTANT
+    family = MONOMIAL
   []
   [tracking]
     order = CONSTANT
@@ -91,10 +93,16 @@ nu = 0.24
   []
 
 	[Y1]
+    order = CONSTANT
+    family = MONOMIAL
 	[]
 	[Y2]
+    order = CONSTANT
+    family = MONOMIAL
 	[]
 	[Y3]
+    order = CONSTANT
+    family = MONOMIAL
 	[]
 []
 
@@ -121,9 +129,7 @@ nu = 0.24
 
 {MESH}
 
-
 ###global parameters for configuration consistency###
-
 [Kernels]
 
   ###tracking shock location###

@@ -47,8 +47,12 @@ The update is written for the energy rho T: face fluxes are G_f (T_j - T_i) with
 G_f = rho_f lam / (1 + 4 lam), rho_f = min of the two cells, so energy is conserved exactly and every
 cell still moves by a convex combination of its neighbours (G_f / rho_i <= 1/4). With rho = 1 this is
 exactly version 2. Coarse training targets are mass-weighted: Y and T are averaged with weight rho.
-Fine FD runs get a uniform or smoothly varying random density (--rho-range, --rho-uniform-fraction,
---rho-length), and the synthetic large-cell fronts are 1D fronts at --profile-densities densities.
+Fine FD runs get a random density field (--rho-range, --rho-mix): uniform, smooth (Gaussian random
+field, --rho-length) or grains (periodic Voronoi grains of one density each with binder layers of
+another, --grain-size, --binder-width; sharp jumps like a PBX microstructure). Reacted hotspots start
+at a random reacted fraction Y3 in --burnt-level. The synthetic large-cell fronts are 1D fronts at
+--profile-densities densities, solved on their own finer grid (--profile-dx, default 0.25 nm: at
+1 nm the front speed is 6-14% low, at 0.5 nm 0.4-2.5% low against 0.25 nm).
 
 Microstructures (--microstructures DIR): FD runs instead take density and background temperature
 from structures made by the matiatom generator (microstructures.py; --generate-microstructures N
@@ -108,10 +112,13 @@ def parse_args():
     g.add_argument("--t-end", type=float, default=1.5, help="length of each run, ns")
     g.add_argument("--trajectories", type=int, default=32, help="training runs")
     g.add_argument("--holdout", type=int, default=2, help="extra runs kept for evaluation")
-    g.add_argument("--radius", type=float, nargs=2, default=[10.0, 40.0], help="hotspot radius / slab half-width, nm")
+    g.add_argument("--radius", type=float, nargs=2, default=[5.0, 80.0],
+                   help="hotspot radius / slab half-width, nm (log-uniform)")
     g.add_argument("--t-hot", type=float, nargs=2, default=[1300.0, 2000.0], help="hotspot temperature, K")
     g.add_argument("--t-cold", type=float, nargs=2, default=[300.0, 600.0], help="background temperature, K")
-    g.add_argument("--burnt-fraction", type=float, default=0.25, help="fraction of runs whose hotspot starts reacted")
+    g.add_argument("--burnt-fraction", type=float, default=0.35, help="fraction of runs whose hotspot starts reacted")
+    g.add_argument("--burnt-level", type=float, nargs=2, default=[0.2, 1.0],
+                   help="reacted fraction Y3 of a reacted hotspot (uniform in this range; Y1 = 1 - Y3)")
     g.add_argument("--t-hot-burnt", type=float, nargs=2, help="temperature of reacted hotspots, K (default --t-hot)")
     g.add_argument("--planar-fraction", type=float, default=0.25,
                    help="fraction of runs with a planar slab instead of a disc (1D-like fronts)")
@@ -123,8 +130,12 @@ def parse_args():
     g = p.add_argument_group("density (version 3)")
     g.add_argument("--rho-range", type=float, nargs=2, default=[0.7, 1.2],
                    help="relative density rho / RHO drawn for the training fields")
-    g.add_argument("--rho-uniform-fraction", type=float, default=0.3,
-                   help="fraction of FD runs with one uniform density; the rest get a smooth random field")
+    g.add_argument("--rho-mix", type=float, nargs=3, default=[0.25, 0.25, 0.5], metavar=("UNIFORM", "SMOOTH", "GRAINS"),
+                   help="relative frequency of the density field kinds of the FD runs")
+    g.add_argument("--grain-size", type=float, nargs=2, default=[15.0, 150.0],
+                   help="grain spacing of the grain fields, nm (log-uniform)")
+    g.add_argument("--binder-width", type=float, nargs=2, default=[0.0, 0.25],
+                   help="binder layer width of the grain fields, as a fraction of the grain spacing")
     g.add_argument("--rho-length", type=float, nargs=2, default=[5.0, 60.0],
                    help="correlation length of the random density fields, nm (log-uniform)")
     g.add_argument("--k-exp", type=float, default=0.0,
@@ -159,6 +170,9 @@ def parse_args():
     g.add_argument("--profile-densities", type=int, default=3,
                    help="densities across --rho-range for the 1D fronts (profiles x densities fronts in all)")
     g.add_argument("--profile-length", type=float, default=800.0, help="1D FD domain for the profiles, nm")
+    g.add_argument("--profile-dx", type=float, default=0.25,
+                   help="node spacing of the 1D fronts, nm (0 = --dx); dt is capped at the conduction limit")
+    g.add_argument("--profile-workers", type=int, default=0, help="processes for the 1D fronts (0 = one per front)")
     g = p.add_argument_group("model and training")
     g.add_argument("--width", type=int, default=53, help="channels of each conv layer (version 2 used 48)")
     g.add_argument("--depth", type=int, default=6, help="3x3 conv layers (receptive field: depth cells per side)")
@@ -208,19 +222,53 @@ def restrict_state(U, rho, fx, fy):
     return Uc.reshape(*lead, *Uc.shape[-3:]), rc.reshape(*lead, 1, *rc.shape[-2:])
 
 
+def voronoi_gaps(n, dx, spacing, rng, device="cpu"):
+    """Periodic Voronoi grains on the n x n grid (nodes at i dx): grain index and the gap d2 - d1
+    between the distances to the two nearest seeds (0 on a grain boundary), both (n, n)."""
+    L = n * dx
+    count = max(2, int(round((L / spacing) ** 2)))
+    seeds = torch.tensor(rng.uniform(0, L, (count, 2)), dtype=torch.float32, device=device)
+    xs = torch.arange(n, dtype=torch.float32, device=device) * dx
+    X, Y = torch.meshgrid(xs, xs, indexing="ij")
+    points = torch.stack([X.reshape(-1), Y.reshape(-1)], 1)
+    grain, gap = [], []
+    for chunk in points.split(max(1, (1 << 25) // count)):
+        d = (chunk[:, None, :] - seeds[None]).abs()
+        d = torch.minimum(d, L - d)  # minimum image: the grains wrap around
+        best = torch.topk(torch.hypot(d[..., 0], d[..., 1]), 2, dim=1, largest=False)
+        grain.append(best.indices[:, 0])
+        gap.append(best.values[:, 1] - best.values[:, 0])
+    return torch.cat(grain).view(n, n).cpu().numpy(), torch.cat(gap).view(n, n).cpu().numpy(), count
+
+
 def random_density(rng, n, dx, args):
-    """Relative density on the fine grid: uniform, or a smooth Gaussian random field whose
-    values span a random sub-interval of --rho-range."""
+    """Relative density on the fine grid, one of (frequencies --rho-mix):
+      uniform  one value from --rho-range
+      smooth   Gaussian random field (correlation length --rho-length) spanning a random sub-interval
+      grains   periodic Voronoi grains (spacing --grain-size), each of one density from a random
+               sub-interval, with binder layers (width --binder-width x spacing) of one other density
+    """
     lo, hi = args.rho_range
-    if rng.uniform() < args.rho_uniform_fraction or lo == hi:
+    weights = np.asarray(args.rho_mix, dtype=float)
+    kind = rng.choice(["uniform", "smooth", "grains"], p=weights / weights.sum()) if lo < hi else "uniform"
+    if kind == "uniform":
         return np.full((n, n), rng.uniform(lo, hi)), "uniform"
-    ell = log_uniform(rng, *args.rho_length)
-    k = 2 * np.pi * np.fft.fftfreq(n, d=dx)
-    kk = k[:, None] ** 2 + k[None, :] ** 2
-    field = np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((n, n))) * np.exp(-0.5 * kk * ell ** 2)))
-    field = (field - field.min()) / max(field.max() - field.min(), 1e-12)
+    if kind == "smooth":
+        ell = log_uniform(rng, *args.rho_length)
+        k = 2 * np.pi * np.fft.fftfreq(n, d=dx)
+        kk = k[:, None] ** 2 + k[None, :] ** 2
+        field = np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((n, n))) * np.exp(-0.5 * kk * ell ** 2)))
+        field = (field - field.min()) / max(field.max() - field.min(), 1e-12)
+        a, b = np.sort(rng.uniform(lo, hi, 2))
+        return a + (b - a) * field, f"smooth l = {ell:.0f} nm"
+    spacing = log_uniform(rng, *args.grain_size)
+    grain, gap, count = voronoi_gaps(n, dx, spacing, rng, args.gen_device)
     a, b = np.sort(rng.uniform(lo, hi, 2))
-    return a + (b - a) * field, f"random l = {ell:.0f} nm"
+    field = rng.uniform(a, b, count)[grain]
+    width = rng.uniform(*args.binder_width) * spacing
+    binder = rng.uniform(lo, hi)
+    field = np.where(gap < width, binder, field)
+    return field, f"grains {spacing:.0f} nm, binder {width:.1f} nm at {binder:.2f}"
 
 
 def normalize(U):
@@ -241,6 +289,8 @@ def log_uniform(rng, lo, hi, size=None):
 # ---------------------------------------------------------------- A: fine FD data
 
 def initial_state(n, dx, radius, t_hot, t_cold, burnt, planar, center):
+    """Hot disc (or slab) on the background t_cold (number or (n, n) field). burnt: the hotspot's
+    reacted fraction Y3 (0 or False: unreacted; True: 1), with Y1 = 1 - Y3."""
     i = np.arange(n)[:, None]
     j = np.arange(n)[None, :]
     ox = i * dx - 0.5 * (n - 1) * dx - center[0]
@@ -248,8 +298,9 @@ def initial_state(n, dx, radius, t_hot, t_cold, burnt, planar, center):
     hot = (np.abs(ox) + 0 * oy <= radius) if planar else (ox * ox + oy * oy <= radius * radius)
     U = np.zeros((4, n, n))
     U[0] = 1.0
-    if burnt:
-        U[0][hot], U[2][hot] = 0.0, 1.0
+    level = float(burnt)
+    if level > 0:
+        U[0][hot], U[2][hot] = 1.0 - level, level
     U[3] = np.where(hot, t_hot, t_cold)
     return U
 
@@ -258,8 +309,9 @@ def run_trajectory(args, rng, shapes, structures=()):
     """One hotspot (on a microstructure window when structures are given); for every box shape,
     coarse snapshots every dt_snap."""
     n, dx = args.n, args.dx
-    radius = rng.uniform(*args.radius)
+    radius = log_uniform(rng, *args.radius)
     burnt = rng.uniform() < args.burnt_fraction
+    level = rng.uniform(*args.burnt_level) if burnt else 0.0
     planar = rng.uniform() < args.planar_fraction
     t_hot = rng.uniform(*(args.t_hot_burnt if burnt and args.t_hot_burnt else args.t_hot))
     t_cold = rng.uniform(*args.t_cold)
@@ -273,7 +325,7 @@ def run_trajectory(args, rng, shapes, structures=()):
     center = tuple(rng.uniform(-0.5, 0.5, size=2) * max(args.factors) * dx)
     if ms is None:
         rho_np, rho_kind = random_density(rng, n, dx, args)
-    U = torch.tensor(initial_state(n, dx, radius, t_hot, t_cold, burnt, planar, center),
+    U = torch.tensor(initial_state(n, dx, radius, t_hot, t_cold, level, planar, center),
                      dtype=torch.float64, device=args.gen_device)
     rho = torch.tensor(rho_np, dtype=torch.float64, device=args.gen_device)
     limit = fd.stable_dt(dx, dx, rho.min().item(), rho.max().item() ** args.k_exp)
@@ -291,7 +343,7 @@ def run_trajectory(args, rng, shapes, structures=()):
     return {"coarse": {s: torch.stack(v) for s, v in coarse.items()}, "rho": rho_c, "rho_kind": rho_kind,
             "rho_range": (rho.min().item(), rho.max().item()), "radius": radius, "t_hot": t_hot,
             "t_cold": float(np.mean(t_cold)), "t_cold_range": (float(np.min(t_cold)), float(np.max(t_cold))),
-            "micro": ms["name"] if ms is not None else None, "burnt": burnt, "planar": planar}
+            "micro": ms["name"] if ms is not None else None, "burnt": burnt, "burnt_level": level, "planar": planar}
 
 
 def load_or_generate(args, shapes):
@@ -324,7 +376,7 @@ def load_or_generate(args, shapes):
         background = f"{lo:.0f}-{hi:.0f} K" if hi - lo > 0.5 else f"{r['t_cold']:.0f} K"
         print(f"run {k + 1}/{args.trajectories + args.holdout}: {'slab' if r['planar'] else 'disc'} "
               f"r = {r['radius']:.1f} nm, T = {r['t_hot']:.0f} K on {background}"
-              f"{', burnt core' if r['burnt'] else ''}, rho {r['rho_range'][0]:.2f}-{r['rho_range'][1]:.2f} "
+              f"{', burnt core Y3 = %.2f' % r['burnt_level'] if r['burnt'] else ''}, rho {r['rho_range'][0]:.2f}-{r['rho_range'][1]:.2f} "
               f"({r['rho_kind']}), {time.time() - start:.0f} s", flush=True)
     data = {"train": runs[:args.trajectories], "test": runs[args.trajectories:],
             "dt_snap": args.dt_snap, "dx": args.dx, "k_exp": args.k_exp}
@@ -379,13 +431,14 @@ def residual_1d(U, dx, rho=1.0, k_exp=0.0):
 def traveling_front(t_cold, args, rho=1.0):
     """Planar front from a hot slab at x = 0 in material of uniform relative density rho, run until
     steady; returns its profile and speed."""
-    dx, L = args.dx, args.profile_length
+    dx, L = getattr(args, "profile_dx", 0.0) or args.dx, args.profile_length
     k_exp = getattr(args, "k_exp", 0.0)
     x = np.arange(int(round(L / dx)) + 1) * dx
     U = np.zeros((4, len(x)))
     U[0] = 1.0
     U[3] = np.where(x <= 30.0, 1800.0, t_cold)
-    h = args.dt_fine
+    h = min(args.dt_fine, fd.stable_dt(dx, dx, rho, max(rho, 1e-12) ** k_exp))
+    h = 0.05 / math.ceil(0.05 / h)  # whole steps per 0.05 ns
     t, times, pos = 0.0, [], []
     while True:
         for _ in range(int(round(0.05 / h))):
@@ -413,17 +466,28 @@ def traveling_front(t_cold, args, rho=1.0):
             "T_burnt": f[3, 0]}
 
 
+def _front_job(job):
+    t_cold, rho, args = job
+    start = time.time()
+    return traveling_front(t_cold, args, rho), time.time() - start
+
+
 def make_profiles(args):
-    profiles = []
+    from concurrent.futures import ProcessPoolExecutor
+    import multiprocessing as mp
     densities = np.linspace(*args.rho_range, args.profile_densities) if args.profile_densities > 1 \
         else [float(np.mean(args.rho_range))]
-    for t_cold in np.linspace(*args.t_cold, args.profiles):
-        for rho in densities:
-            start = time.time()
-            p = traveling_front(t_cold, args, float(rho))
+    jobs = [(float(t_cold), float(rho), argparse.Namespace(**vars(args)))
+            for t_cold in np.linspace(*args.t_cold, args.profiles) for rho in densities]
+    workers = min(len(jobs), args.profile_workers or len(jobs), os.cpu_count() or 1)
+    print(f"1D fronts at {args.profile_dx or args.dx:g} nm on {workers} processes", flush=True)
+    profiles = []
+    # spawn, not fork: the parent may already hold a CUDA context
+    with ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn")) as ex:
+        for p, sec in ex.map(_front_job, jobs):
             profiles.append(p)
-            print(f"1D front on {t_cold:.0f} K, rho {rho:.2f}: {p['speed']:.1f} m/s, burnt T {p['T_burnt']:.0f} K "
-                  f"({time.time() - start:.0f} s)", flush=True)
+            print(f"1D front on {p['t_cold']:.0f} K, rho {p['rho']:.2f}: {p['speed']:.1f} m/s, "
+                  f"burnt T {p['T_burnt']:.0f} K ({sec:.0f} s)", flush=True)
     return profiles
 
 
@@ -797,7 +861,7 @@ def evaluate(args, data, shapes, model):
     m_min = snaps(args.dt_range[0], args.dt_snap)
     for k, run in enumerate(data["test"] or data["train"][:1]):
         print(f"\nheld-out run {k + 1}: {'slab' if run['planar'] else 'disc'} r0 = {run['radius']:.1f} nm, "
-              f"T0 = {run['t_hot']:.0f} K on {run['t_cold']:.0f} K{', burnt core' if run['burnt'] else ''}"
+              f"T0 = {run['t_hot']:.0f} K on {run['t_cold']:.0f} K{', burnt core Y3 = %.2f' % run.get('burnt_level', 1.0) if run['burnt'] else ''}"
               + (f", rho {run['rho_range'][0]:.2f}-{run['rho_range'][1]:.2f} ({run['rho_kind']})" if "rho" in run else "")
               + (f", background {run['t_cold_range'][0]:.0f}-{run['t_cold_range'][1]:.0f} K" if "t_cold_range" in run else ""))
         for shape in (s for s in shapes if s[0] == s[1]):

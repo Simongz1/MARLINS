@@ -28,6 +28,12 @@
  * Model interface: input (1, 7, nx, ny) float64 = Y1, Y2, Y3, T, dt [ns], hx [nm], hy [nm];
  * output (1, 4, nx, ny) float64 = Y1, Y2, Y3, T at t + dt. Mesh lengths and times are converted
  * with length_scale (nm per mesh length unit) and time_scale (ns per time unit).
+ *
+ * Version-3 models (density input, exported with has_rho = true) take one more channel, the
+ * relative density rho / reference_density, before dt:
+ *   input (1, 8, nx, ny) float64 = Y1, Y2, Y3, T, rho_rel, dt, hx, hy.
+ * The channel count is read from the model file; a version-3 model needs the density variable and
+ * an older model refuses it. rho_rel is clamped to relative_density_bounds (the trained range).
  */
 class IncrementalSurrogateUO : public ElementUserObject
 {
@@ -61,6 +67,9 @@ protected:
   const unsigned int _num_threads;
   const Real _mask_threshold;
   const bool _clamp_species;
+  const Real _reference_density;
+  const Real _rho_min;
+  const Real _rho_max;
 
   /// Old (start of step) values of the coupled fields
   const VariableValue & _T_old;
@@ -70,11 +79,17 @@ protected:
   const VariableValue * const _mask;
   const VariableValue * const _inactive;
   const Real _inactive_threshold;
+  /// Optional density (any units; divided by reference_density)
+  const VariableValue * const _density;
+  /// True if the model takes the density channel (version 3)
+  bool _model_density;
+  /// Clamped-density warning already printed
+  bool _warned_density;
 
   Real _xmin, _ymin, _hx, _hy;
   std::unordered_map<dof_id_type, unsigned int> _index;
 
-  /// Gathered state: channels T, Y1, Y2, Y3, active (1/0), filled, each _n long
+  /// Gathered state: channels T, Y1, Y2, Y3, active (1/0), filled, relative density, each _n long
   std::vector<Real> _state;
   /// Rates per grid cell: channels T, Y1, Y2, Y3, each _n long
   std::vector<Real> _rates;

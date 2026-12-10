@@ -161,8 +161,10 @@ def seed_hotspots(nx, ny, hx, hy, spots, t_cold, sub=8):
     gets the area fraction phi each hotspot covers (sub x sub samples per cell), so hotspots
     smaller than a cell become a partial-cell average. Where hotspots overlap, the hotter /
     more reacted value wins (not energy conserving, but only for the initial condition).
+    t_cold is a number or an (nx, ny) background field (e.g. a microstructure's shock temperature).
     """
-    T = np.full((nx, ny), float(t_cold))
+    T0 = np.broadcast_to(np.asarray(t_cold, dtype=float), (nx, ny))
+    T = T0.copy()
     Y = np.zeros((3, nx, ny))
     Y[0] = 1.0
     offsets = (np.arange(sub) + 0.5) / sub
@@ -176,7 +178,7 @@ def seed_hotspots(nx, ny, hx, hy, spots, t_cold, sub=8):
         inside = (xs[:, None] - cx) ** 2 + (ys[None, :] - cy) ** 2 <= r * r
         phi = inside.reshape(i1 - i0, sub, j1 - j0, sub).mean(axis=(1, 3))
         cells = (slice(i0, i1), slice(j0, j1))
-        T[cells] = np.maximum(T[cells], t_cold + phi * (t_hot - t_cold))
+        T[cells] = np.maximum(T[cells], T0[cells] + phi * (t_hot - T0[cells]))
         if burnt:
             Y3 = np.maximum(Y[2][cells], phi)
             Y[2][cells], Y[1][cells], Y[0][cells] = Y3, 0.0, 1.0 - Y3
